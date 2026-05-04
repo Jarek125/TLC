@@ -30,6 +30,12 @@ import tokenizers
 from llava.constants import IGNORE_INDEX, IMAGE_TOKEN_INDEX, DEFAULT_IMAGE_TOKEN, DEFAULT_IM_START_TOKEN, DEFAULT_IM_END_TOKEN
 from torch.utils.data import Dataset
 from llava.train.llava_trainer import LLaVATrainer
+from llava.train.llama_tlc_attn_monkey_patch import (
+    replace_llama_attn_with_tlc_attn,
+    init_tlc_modules,
+    verify_tlc_modules,
+    extract_tlc_state_dict,
+)
 
 from llava import conversation as conversation_lib
 from llava.model import *
@@ -113,9 +119,12 @@ class TrainingArguments(transformers.TrainingArguments):
 
 
 def maybe_zero_3(param, ignore_status=False, name=None):
-    from deepspeed import zero
-    from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
     if hasattr(param, "ds_id"):
+        try:
+            from deepspeed import zero
+            from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
+        except ImportError as exc:
+            raise ImportError("DeepSpeed is required to gather ZeRO-partitioned parameters.") from exc
         if param.ds_status == ZeroParamStatus.NOT_AVAILABLE:
             if not ignore_status:
                 logging.warning(f"{name}: param.ds_status != ZeroParamStatus.NOT_AVAILABLE: {param.ds_status}")
@@ -785,7 +794,7 @@ def make_supervised_data_module(tokenizer: transformers.PreTrainedTokenizer,
                 data_collator=data_collator)
 
 
-def train(attn_implementation=None):
+def train(attn_implementation=None, tlc_config=None):
     global local_rank
 
     parser = transformers.HfArgumentParser(
@@ -799,8 +808,6 @@ def train(attn_implementation=None):
         from transformers import BitsAndBytesConfig
         bnb_model_from_pretrained_args.update(dict(
             device_map={"": training_args.device},
-            load_in_4bit=training_args.bits == 4,
-            load_in_8bit=training_args.bits == 8,
             quantization_config=BitsAndBytesConfig(
                 load_in_4bit=training_args.bits == 4,
                 load_in_8bit=training_args.bits == 8,
@@ -874,6 +881,20 @@ def train(attn_implementation=None):
                 model.to(torch.float16)
         rank0_print("Adding LoRA adapters...")
         model = get_peft_model(model, lora_config)
+
+    if tlc_config is not None:
+        replace_llama_attn_with_tlc_attn(**tlc_config)
+        init_tlc_modules(
+            model,
+            tlc_num_types=tlc_config["tlc_num_types"],
+            tlc_compat_init=tlc_config["tlc_compat_init"],
+        )
+        verify_tlc_modules(model)
+        model.config.tlc_enabled = True
+        for key, value in tlc_config.items():
+            setattr(model.config, key, value)
+    else:
+        model.config.tlc_enabled = False
 
     if 'mpt' in model_args.model_name_or_path:
         tokenizer = transformers.AutoTokenizer.from_pretrained(
@@ -985,6 +1006,12 @@ def train(attn_implementation=None):
     else:
         safe_save_model_for_hf_trainer(trainer=trainer,
                                        output_dir=training_args.output_dir)
+
+    if tlc_config is not None and (training_args.local_rank == 0 or training_args.local_rank == -1):
+        torch.save(
+            extract_tlc_state_dict(model),
+            os.path.join(training_args.output_dir, "tlc_trainables.bin"),
+        )
 
 
 if __name__ == "__main__":

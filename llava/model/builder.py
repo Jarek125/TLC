@@ -21,6 +21,64 @@ from transformers import AutoTokenizer, AutoModelForCausalLM, AutoConfig, BitsAn
 import torch
 from llava.model import *
 from llava.constants import DEFAULT_IMAGE_PATCH_TOKEN, DEFAULT_IM_START_TOKEN, DEFAULT_IM_END_TOKEN
+from llava.train.llama_tlc_attn_monkey_patch import (
+    replace_llama_attn_with_tlc_attn,
+    init_tlc_modules,
+    verify_tlc_modules,
+    load_tlc_state_dict,
+)
+
+
+def _get_tlc_config_from_model_config(config):
+    if not getattr(config, "tlc_enabled", False):
+        return None
+
+    keys = [
+        "tlc_num_types",
+        "tlc_alpha",
+        "tlc_bias_temperature",
+        "tlc_compat_init",
+        "tlc_comp_beta",
+        "tlc_comp_eps",
+        "tlc_res_gamma",
+        "tlc_res_eps",
+        "tlc_obj_type_index",
+    ]
+    tlc_config = {}
+    for key in keys:
+        if not hasattr(config, key):
+            raise RuntimeError(f"TLC is enabled but missing `{key}` in config.")
+        tlc_config[key] = getattr(config, key)
+    return tlc_config
+
+
+def _enable_tlc_if_needed(model):
+    tlc_config = _get_tlc_config_from_model_config(model.config)
+    if tlc_config is None:
+        return None
+    replace_llama_attn_with_tlc_attn(**tlc_config)
+    init_tlc_modules(
+        model,
+        tlc_num_types=tlc_config["tlc_num_types"],
+        tlc_compat_init=tlc_config["tlc_compat_init"],
+    )
+    verify_tlc_modules(model)
+    return tlc_config
+
+
+def _load_tlc_trainables_if_exists(model_path, model):
+    tlc_path = os.path.join(model_path, "tlc_trainables.bin")
+    if os.path.exists(tlc_path):
+        tlc_state = torch.load(tlc_path, map_location="cpu")
+        tlc_state = {
+            (k[17:] if k.startswith("base_model.model.") else k): v
+            for k, v in tlc_state.items()
+        }
+        tlc_state = {
+            (k[6:] if k.startswith("model.model.") else k): v
+            for k, v in tlc_state.items()
+        }
+        load_tlc_state_dict(model, tlc_state)
 
 
 def load_pretrained_model(model_path, model_base, model_name, load_8bit=False, load_4bit=False, device_map="auto", device="cuda", use_flash_attn=False, **kwargs):
@@ -32,15 +90,19 @@ def load_pretrained_model(model_path, model_base, model_name, load_8bit=False, l
     if load_8bit:
         kwargs['load_in_8bit'] = True
     elif load_4bit:
-        kwargs['load_in_4bit'] = True
+        # Use only BitsAndBytesConfig; do not set load_in_4bit again in kwargs
+        # (newer Transformers raise if both quantization_config and load_in_4bit are passed).
         kwargs['quantization_config'] = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_compute_dtype=torch.float16,
             bnb_4bit_use_double_quant=True,
             bnb_4bit_quant_type='nf4'
         )
+        # Some transformers/accelerate versions call `.to(device)` during dispatch
+        # when device_map is provided, which is invalid for 4-bit models.
+        kwargs.pop('device_map', None)
     else:
-        kwargs['torch_dtype'] = torch.float16
+        kwargs['torch_dtype'] = torch.float16 if device == "cuda" else torch.float32
 
     if use_flash_attn:
         kwargs['attn_implementation'] = 'flash_attention_2'
@@ -52,9 +114,12 @@ def load_pretrained_model(model_path, model_base, model_name, load_8bit=False, l
         if 'lora' in model_name.lower() and model_base is not None:
             from llava.model.language_model.llava_llama import LlavaConfig
             lora_cfg_pretrained = LlavaConfig.from_pretrained(model_path)
+            if hasattr(lora_cfg_pretrained, "quantization_config"):
+                delattr(lora_cfg_pretrained, "quantization_config")
             tokenizer = AutoTokenizer.from_pretrained(model_base, use_fast=False)
             print('Loading LLaVA from base model...')
             model = LlavaLlamaForCausalLM.from_pretrained(model_base, low_cpu_mem_usage=True, config=lora_cfg_pretrained, **kwargs)
+            _enable_tlc_if_needed(model)
             token_num, tokem_dim = model.lm_head.out_features, model.lm_head.in_features
             if model.lm_head.weight.shape[0] != token_num:
                 model.lm_head.weight = torch.nn.Parameter(torch.empty(token_num, tokem_dim, device=model.device, dtype=model.dtype))
@@ -76,7 +141,14 @@ def load_pretrained_model(model_path, model_base, model_name, load_8bit=False, l
             non_lora_trainables = {(k[11:] if k.startswith('base_model.') else k): v for k, v in non_lora_trainables.items()}
             if any(k.startswith('model.model.') for k in non_lora_trainables):
                 non_lora_trainables = {(k[6:] if k.startswith('model.') else k): v for k, v in non_lora_trainables.items()}
+            model_state = model.state_dict()
+            non_lora_trainables = {
+                k: v
+                for k, v in non_lora_trainables.items()
+                if k in model_state and tuple(model_state[k].shape) == tuple(v.shape)
+            }
             model.load_state_dict(non_lora_trainables, strict=False)
+            _load_tlc_trainables_if_exists(model_path, model)
 
             from peft import PeftModel
             print('Loading LoRA weights...')
@@ -97,10 +169,12 @@ def load_pretrained_model(model_path, model_base, model_name, load_8bit=False, l
                 tokenizer = AutoTokenizer.from_pretrained(model_base, use_fast=False)
                 cfg_pretrained = AutoConfig.from_pretrained(model_path)
                 model = LlavaLlamaForCausalLM.from_pretrained(model_base, low_cpu_mem_usage=True, config=cfg_pretrained, **kwargs)
+            _enable_tlc_if_needed(model)
 
             mm_projector_weights = torch.load(os.path.join(model_path, 'mm_projector.bin'), map_location='cpu')
             mm_projector_weights = {k: v.to(torch.float16) for k, v in mm_projector_weights.items()}
             model.load_state_dict(mm_projector_weights, strict=False)
+            _load_tlc_trainables_if_exists(model_path, model)
         else:
             if 'mpt' in model_name.lower():
                 tokenizer = AutoTokenizer.from_pretrained(model_path, use_fast=True)
@@ -119,6 +193,8 @@ def load_pretrained_model(model_path, model_base, model_name, load_8bit=False, l
                     low_cpu_mem_usage=True,
                     **kwargs
                 )
+            _enable_tlc_if_needed(model)
+            _load_tlc_trainables_if_exists(model_path, model)
     else:
         # Load language model
         if model_base is not None:
