@@ -1,0 +1,4 @@
+{"question_id": 1, "image": "img001.jpg", "text": "请用中文描述图中主要物体及其数量。"}
+{"question_id": 2, "image": "img002.png", "text": "请用中文描述图中物体之间的空间关系（例如在上方、旁边、前后）。"}
+{"question_id": 3, "image": "img003.jpg", "text": "图中是否存在自行车？请用中文回答是或否，并给一句理由。"}
+{"question_id": 4, "image": "finger.jpg", "text": "请用中文描述图中的手掌以及手指个数。"}

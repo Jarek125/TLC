@@ -9,9 +9,19 @@ dist
 *.log.*
 *.json
 *.jsonl
+!scripts/tlc/questions_template.jsonl
+# POPE benchmark / splits shipped with this fork (override blanket *.json above)
+!POPE-main/**/*.json
+!POPE-main/**/*.jsonl
 
 # Data
 !**/alpaca-data-conversation.json
+playground/data/my_eval/
+
+# Large / local artifacts (do not commit)
+*.zip
+*.pt
+*.pth
 
 # Editor
 .idea
